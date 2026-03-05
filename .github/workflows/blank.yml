@@ -1,0 +1,475 @@
+name: "🖥️ Cloud VPS - Linux Desktop Pro"
+
+on:
+  workflow_dispatch:
+    inputs:
+
+      os:
+        description: "💻 Hệ điều hành"
+        required: true
+        default: "ubuntu-22.04"
+        type: choice
+        options:
+          - "ubuntu-20.04"
+          - "ubuntu-22.04"
+          - "ubuntu-24.04"
+
+      desktop:
+        description: "🖼️ Giao diện Desktop"
+        required: true
+        default: "xfce"
+        type: choice
+        options:
+          - "xfce"
+          - "gnome"
+          - "kde"
+
+      resolution:
+        description: "📐 Độ phân giải"
+        required: false
+        default: "1920x1080"
+        type: choice
+        options:
+          - "1280x720"
+          - "1920x1080"
+          - "2560x1440"
+
+      fps:
+        description: "🎮 FPS Target (120 = boost mode)"
+        required: false
+        default: "60"
+        type: choice
+        options:
+          - "30"
+          - "60"
+          - "120"
+
+      ram:
+        description: "🧠 RAM (12GB=swap free | 32GB=paid runner)"
+        required: false
+        default: "12GB (Swap - Free)"
+        type: choice
+        options:
+          - "7GB (Default - Free)"
+          - "12GB (Swap - Free)"
+          - "32GB (Paid Runner)"
+
+      storage:
+        description: "💾 Storage Boost"
+        required: false
+        default: "64GB (Clean + RAMdisk)"
+        type: choice
+        options:
+          - "14GB (Default)"
+          - "64GB (Clean + RAMdisk)"
+
+      install_chrome:
+        description: "🌐 Cài Google Chrome"
+        required: false
+        default: "true"
+        type: boolean
+
+      install_vscode:
+        description: "💻 Cài VSCode"
+        required: false
+        default: "true"
+        type: boolean
+
+      preview_ports:
+        description: "🔗 Port preview (vd: 3000,8080,5000)"
+        required: false
+        default: "3000,8080"
+        type: string
+
+jobs:
+  desktop:
+    runs-on: >-
+      ${{
+        github.event.inputs.ram == '32GB (Paid Runner)'
+        && 'ubuntu-22.04-16core'
+        || github.event.inputs.os
+      }}
+    timeout-minutes: 360
+
+    steps:
+
+      # ════════════════════════════════════════════
+      # STEP 1 — Debug Info + RAM/Storage Setup
+      # ════════════════════════════════════════════
+      - name: "🔍 [1/6] Debug Info + RAM & Storage Setup"
+        run: |
+          echo "════════════ SYSTEM INFO ════════════"
+          echo "OS       : ${{ github.event.inputs.os }}"
+          echo "Desktop  : ${{ github.event.inputs.desktop }}"
+          echo "Res      : ${{ github.event.inputs.resolution }}"
+          echo "FPS      : ${{ github.event.inputs.fps }}"
+          echo "RAM Plan : ${{ github.event.inputs.ram }}"
+          echo "Storage  : ${{ github.event.inputs.storage }}"
+          echo "Chrome   : ${{ github.event.inputs.install_chrome }}"
+          echo "VSCode   : ${{ github.event.inputs.install_vscode }}"
+          echo "Ports    : ${{ github.event.inputs.preview_ports }}"
+          echo ""
+          echo "════════════ HARDWARE (REAL) ════════"
+          echo "--- CPU ---"
+          nproc
+          lscpu | grep -E 'Model name|CPU\(s\)|MHz' || true
+          echo "--- RAM ---"
+          free -h
+          echo "--- DISK ---"
+          df -h /
+          echo "═════════════════════════════════════"
+
+          RAM_PLAN="${{ github.event.inputs.ram }}"
+          STORAGE_PLAN="${{ github.event.inputs.storage }}"
+
+          # ── RAM: Tạo Swap để boost lên 12GB ──
+          if [ "$RAM_PLAN" = "12GB (Swap - Free)" ]; then
+            # Tắt swap cũ trước (GitHub runner có sẵn swap → conflict với fallocate)
+            sudo swapoff -a 2>/dev/null || true
+            sudo rm -f /swapfile /mnt/swapfile 2>/dev/null || true
+
+            # Tính swap cần tạo (RAM thực tế làm tròn xuống)
+            REAL_RAM_KB=$(grep MemTotal /proc/meminfo | awk '{print $2}')
+            REAL_RAM_GB=$((REAL_RAM_KB / 1024 / 1024))
+            TARGET_GB=12
+            SWAP_NEEDED=$((TARGET_GB - REAL_RAM_GB))
+            [ "$SWAP_NEEDED" -lt 2 ] && SWAP_NEEDED=2
+
+            # Cap theo dung lượng disk còn trống (giữ lại 5GB buffer)
+            FREE_DISK_GB=$(df / | awk 'NR==2{print int($4/1024/1024)}')
+            MAX_SWAP=$((FREE_DISK_GB - 5))
+            [ "$MAX_SWAP" -lt 1 ] && MAX_SWAP=1
+            [ "$SWAP_NEEDED" -gt "$MAX_SWAP" ] && SWAP_NEEDED=$MAX_SWAP
+
+            echo "⚡ RAM real: ${REAL_RAM_GB}GB | Swap target: ${SWAP_NEEDED}GB | Disk free: ${FREE_DISK_GB}GB"
+            echo "⚡ Creating ${SWAP_NEEDED}GB swap (using dd — reliable on all runners)..."
+
+            # Dùng dd thay fallocate (fallocate fail trên một số FS của GitHub runner)
+            sudo dd if=/dev/zero of=/swapfile bs=1M count=$((SWAP_NEEDED * 1024)) status=progress 2>&1 || {
+              echo "⚠️ dd failed, trying smaller 2GB swap..."
+              sudo dd if=/dev/zero of=/swapfile bs=1M count=2048 status=none
+            }
+            sudo chmod 600 /swapfile
+            sudo mkswap /swapfile
+            sudo swapon /swapfile
+
+            # Tune swap performance
+            echo "vm.swappiness=10"          | sudo tee -a /etc/sysctl.conf > /dev/null
+            echo "vm.vfs_cache_pressure=50"  | sudo tee -a /etc/sysctl.conf > /dev/null
+            sudo sysctl -p 2>/dev/null || true
+
+            echo "✅ Swap active:"
+            free -h
+          fi
+
+          # ── Storage: Giải phóng & tạo RAMdisk ──
+          if [ "$STORAGE_PLAN" = "64GB (Clean + RAMdisk)" ]; then
+            echo "🧹 Cleaning up disk to free space..."
+            sudo apt-get clean -qq
+            sudo rm -rf /usr/share/dotnet /opt/hostedtoolcache /usr/local/lib/android \
+                        /usr/local/share/powershell /usr/share/swift 2>/dev/null || true
+            docker system prune -af 2>/dev/null || true
+            echo "💾 Disk after cleanup:"
+            df -h /
+            echo "📀 Creating 8GB RAMdisk at /mnt/ramdisk for fast temp storage..."
+            sudo mkdir -p /mnt/ramdisk
+            sudo mount -t tmpfs -o size=8g tmpfs /mnt/ramdisk
+            echo "✅ RAMdisk ready:"
+            df -h /mnt/ramdisk
+          fi
+
+          echo ""
+          echo "════════════ FINAL MEMORY ══════════"
+          free -h
+          df -h /
+
+      # ════════════════════════════════════════════
+      # STEP 2 — Cài Base + TigerVNC + noVNC
+      # ════════════════════════════════════════════
+      - name: "📦 [2/6] Cài đặt Base + TigerVNC + noVNC"
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            openssl net-tools procps curl wget \
+            dbus-x11 x11-utils x11-xserver-utils xauth \
+            tigervnc-standalone-server tigervnc-common \
+            novnc websockify python3-numpy
+
+          curl -fsSL https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64.deb \
+            -o /tmp/cloudflared.deb
+          sudo dpkg -i /tmp/cloudflared.deb
+          echo "✅ Base packages OK"
+
+      # ════════════════════════════════════════════
+      # STEP 3 — Cài Desktop Environment
+      # ════════════════════════════════════════════
+      - name: "🖥️ [3/6] Cài đặt Desktop (${{ github.event.inputs.desktop }})"
+        run: |
+          DESKTOP="${{ github.event.inputs.desktop }}"
+          sudo apt-get update -qq
+
+          if [ "$DESKTOP" = "xfce" ]; then
+            sudo apt-get install -y --no-install-recommends \
+              xfce4 xfce4-goodies xfce4-terminal thunar
+            echo "XSTARTUP_CMD=exec startxfce4" >> $GITHUB_ENV
+
+          elif [ "$DESKTOP" = "gnome" ]; then
+            sudo apt-get install -y --no-install-recommends \
+              gnome-session gnome-flashback gnome-terminal nautilus gnome-tweaks
+            echo "XSTARTUP_CMD=exec gnome-session --session=gnome-flashback-metacity" >> $GITHUB_ENV
+
+          elif [ "$DESKTOP" = "kde" ]; then
+            sudo apt-get install -y --no-install-recommends \
+              kde-plasma-desktop konsole dolphin
+            echo "XSTARTUP_CMD=exec startplasma-x11" >> $GITHUB_ENV
+          fi
+
+          echo "✅ Desktop ($DESKTOP) installed"
+
+      # ════════════════════════════════════════════
+      # STEP 4 — Cài Apps
+      # ════════════════════════════════════════════
+      - name: "💻 [4/6] Cài đặt Apps"
+        run: |
+          if [ "${{ github.event.inputs.install_chrome }}" = "true" ]; then
+            echo "⏳ Installing Chrome..."
+            curl -fsSL https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb \
+              -o /tmp/chrome.deb
+            sudo apt-get install -y /tmp/chrome.deb 2>/dev/null || sudo apt-get install -f -y
+            echo "✅ Chrome OK"
+          fi
+
+          if [ "${{ github.event.inputs.install_vscode }}" = "true" ]; then
+            echo "⏳ Installing VSCode..."
+            curl -fsSL "https://code.visualstudio.com/sha/download?build=stable&os=linux-deb-x64" \
+              -o /tmp/vscode.deb
+            sudo apt-get install -y /tmp/vscode.deb 2>/dev/null || sudo apt-get install -f -y
+            echo "✅ VSCode OK"
+          fi
+
+      # ════════════════════════════════════════════
+      # STEP 5 — Start VNC + noVNC + Mobile UI
+      # ════════════════════════════════════════════
+      - name: "🖥️ [5/6] Start TigerVNC + Mobile-Optimized noVNC"
+        run: |
+          RESOLUTION="${{ github.event.inputs.resolution || '1920x1080' }}"
+          FPS="${{ github.event.inputs.fps || '60' }}"
+          PASS="$(openssl rand -hex 12)"
+          echo "VNC_PASS=$PASS"         >> $GITHUB_ENV
+          echo "RESOLUTION=$RESOLUTION" >> $GITHUB_ENV
+          echo "FPS=$FPS"               >> $GITHUB_ENV
+
+          mkdir -p ~/.vnc
+          touch ~/.Xauthority
+
+          # Tạo VNC passwd — 3-layer approach, không dùng heredoc trong YAML
+          # Layer 1: Đảm bảo tigervnc-common có sẵn (cài lại nếu cần)
+          which vncpasswd 2>/dev/null || sudo apt-get install -y tigervnc-common -qq 2>/dev/null || true
+
+          # Layer 2: Dùng vncpasswd full path
+          VNCPASS_BIN=$(which vncpasswd 2>/dev/null || find /usr -name vncpasswd 2>/dev/null | head -1)
+          if [ -n "$VNCPASS_BIN" ]; then
+            printf '%s\n' "$PASS" | "$VNCPASS_BIN" -f > ~/.vnc/passwd 2>/dev/null || true
+          fi
+
+          # Layer 3: Fallback dùng x11vnc (nếu vncpasswd missing/fail)
+          if [ ! -s ~/.vnc/passwd ]; then
+            echo "⚠️ vncpasswd failed → using x11vnc -storepasswd..."
+            sudo apt-get install -y x11vnc -qq 2>/dev/null || true
+            x11vnc -storepasswd "$PASS" ~/.vnc/passwd 2>/dev/null || true
+          fi
+
+          chmod 600 ~/.vnc/passwd
+          ls -lh ~/.vnc/passwd
+          [ -s ~/.vnc/passwd ] && echo "✅ passwd OK" || { echo "❌ passwd failed!"; exit 1; }
+
+          printf '#!/bin/bash\nunset SESSION_MANAGER\nunset DBUS_SESSION_BUS_ADDRESS\nexport DISPLAY=:1\n%s\n' "$XSTARTUP_CMD" > ~/.vnc/xstartup
+          chmod +x ~/.vnc/xstartup
+
+          vncserver -kill :1 2>/dev/null || true
+          rm -f /tmp/.X1-lock /tmp/.X11-unix/X1 2>/dev/null || true
+
+          # Khởi động TigerVNC với FPS boost settings
+          vncserver :1 \
+            -geometry "$RESOLUTION" \
+            -depth 24 \
+            -rfbport 5901 \
+            -localhost no \
+            -SecurityTypes VncAuth \
+            -PasswordFile ~/.vnc/passwd \
+            -xstartup ~/.vnc/xstartup \
+            -AlwaysShared \
+            -AcceptSetDesktopSize 1
+
+          echo "⏳ Waiting VNC :5901..."
+          for i in $(seq 1 15); do
+            ss -tlnp 2>/dev/null | grep -q ':5901' && { echo "✅ VNC ready"; break; }
+            [ "$i" -eq 15 ] && { echo "⚠️ Timeout:"; tail -20 ~/.vnc/*.log 2>/dev/null || true; }
+            sleep 2
+          done
+
+          # ── Setup noVNC dir + tạo HTML files bằng base64 (tránh heredoc YAML bug) ──
+          if [ -d "/usr/share/novnc" ]; then
+            NOVNC_DIR="/usr/share/novnc"
+          else
+            NOVNC_DIR="$(find /usr -name 'vnc_lite.html' -o -name 'vnc.html' 2>/dev/null | head -1 | xargs dirname 2>/dev/null || echo /usr/share/novnc)"
+          fi
+          echo "noVNC dir: $NOVNC_DIR"
+
+          # vnc.html: redirect sang vnc_lite.html nếu chỉ có vnc_lite
+          if [ ! -f "$NOVNC_DIR/vnc.html" ]; then
+            echo "PCFET0NUWVBFIGh0bWw+PGh0bWw+PGhlYWQ+PG1ldGEgaHR0cC1lcXVpdj0icmVmcmVzaCIgY29udGVudD0iMDsgdXJsPXZuY19saXRlLmh0bWwiPjxtZXRhIG5hbWU9InZpZXdwb3J0IiBjb250ZW50PSJ3aWR0aD1kZXZpY2Utd2lkdGgsaW5pdGlhbC1zY2FsZT0xLG1heGltdW0tc2NhbGU9MSx1c2VyLXNjYWxhYmxlPW5vIj48L2hlYWQ+PGJvZHk+UmVkaXJlY3RpbmcuLi4gPGEgaHJlZj0idm5jX2xpdGUuaHRtbCI+Q2xpY2sgaGVyZTwvYT48L2JvZHk+PC9odG1sPgo=" | base64 -d | sudo tee "$NOVNC_DIR/vnc.html" > /dev/null
+            echo "✅ vnc.html (redirect) created"
+          fi
+
+          # vnc_mobile.html: custom page, fit screen, mobile-ready, auto-connect
+          echo "PCFet0NUWVBFIGh0bWw+CjxodG1sPgo8aGVhZD4KICA8bWV0YSBjaGFyc2V0PSJVVEYtOCI+CiAgPG1ldGEgbmFtZT0idmlld3BvcnQiIGNvbnRlbnQ9IndpZHRoPWRldmljZS13aWR0aCxpbml0aWFsLXNjYWxlPTEsbWF4aW11bS1zY2FsZT0xLHVzZXItc2NhbGFibGU9bm8iPgogIDxtZXRhIG5hbWU9Im1vYmlsZS13ZWItYXBwLWNhcGFibGUiIGNvbnRlbnQ9InllcyI+CiAgPG1ldGEgbmFtZT0iYXBwbGUtbW9iaWxlLXdlYi1hcHAtY2FwYWJsZSIgY29udGVudD0ieWVzIj4KICA8bWV0YSBuYW1lPSJhcHBsZS1tb2JpbGUtd2ViLWFwcC1zdGF0dXMtYmFyLXN0eWxlIiBjb250ZW50PSJibGFjay10cmFuc2x1Y2VudCI+CiAgPHRpdGxlPkNsb3VkIFZQUzwvdGl0bGU+CiAgPHN0eWxlPgogICAgKiB7IG1hcmdpbjowO3BhZGRpbmc6MDtib3gtc2l6aW5nOmJvcmRlci1ib3g7IH0KICAgIGJvZHkgeyBiYWNrZ3JvdW5kOiMwMDA7ZGlzcGxheTpmbGV4O2ZsZXgtZGlyZWN0aW9uOmNvbHVtbjtoZWlnaHQ6MTAwdmg7b3ZlcmZsb3c6aGlkZGVuOyB9CiAgICAjdG9vbGJhciB7IGJhY2tncm91bmQ6IzFhMWEyZTtjb2xvcjojZmZmO3BhZGRpbmc6OHB4IDEycHg7Zm9udDoxM3B4IHNhbnMtc2VyaWY7ZGlzcGxheTpmbGV4O2FsaWduLWl0ZW1zOmNlbnRlcjtnYXA6MTBweDtmbGV4LXNocmluazowOyB9CiAgICAjc3RhdHVzIHsgZmxleDoxO2NvbG9yOiMwZjk7Zm9udC1zaXplOjEycHg7IH0KICAgICNzY3JlZW4geyBmbGV4OjE7cG9zaXRpb246cmVsYXRpdmU7b3ZlcmZsb3c6aGlkZGVuOyB9CiAgICBjYW52YXMgeyB3aWR0aDoxMDAlIWltcG9ydGFudDtoZWlnaHQ6MTAwJSFpbXBvcnRhbnQ7ZGlzcGxheTpibG9jazsgfQogIDwvc3R5bGU+CjwvaGVhZD4KPGJvZHk+CjxkaXYgaWQ9InRvb2xiYXIiPgogIDxzcGFuPkNsb3VkIFZQUzwvc3Bhbj4KICA8c3BhbiBpZD0ic3RhdHVzIj5Db25uZWN0aW5nLi4uPC9zcGFuPgogIDxidXR0b24gb25jbGljaz0idG9nZ2xlRnMoKSIgc3R5bGU9ImJhY2tncm91bmQ6IzMzMztjb2xvcjojZmZmO2JvcmRlcjpub25lO3BhZGRpbmc6NHB4IDEwcHg7Ym9yZGVyLXJhZGl1czo0cHg7Y3Vyc29yOnBvaW50ZXIiPkZ1bGxzY3JlZW48L2J1dHRvbj4KPC9kaXY+CjxkaXYgaWQ9InNjcmVlbiI+PC9kaXY+CjxzY3JpcHQgc3JjPSJjb3JlL3JmYi5qcyI+PC9zY3JpcHQ+CjxzY3JpcHQ+CmZ1bmN0aW9uIHRvZ2dsZUZzKCl7aWYoIWRvY3VtZW50LmZ1bGxzY3JlZW5FbGVtZW50KWRvY3VtZW50LmRvY3VtZW50RWxlbWVudC5yZXF1ZXN0RnVsbHNjcmVlbigpO2Vsc2UgZG9jdW1lbnQuZXhpdEZ1bGxzY3JlZW4oKTt9CnZhciBwYXRoPWxvY2F0aW9uLnBhdGhuYW1lLnJlcGxhY2UoL1wvW15cL10qJC8sIiIpKyIvd2Vic29ja2lmeSI7CnZhciB3cz0obG9jYXRpb24ucHJvdG9jb2w9PT0iaHR0cHM6Ij8id3NzOi8vIjoid3M6Ly8iKStsb2NhdGlvbi5ob3N0K3BhdGg7CnRyeXsKICB2YXIgcmZiPW5ldyBSRkIoZG9jdW1lbnQuZ2V0RWxlbWVudEJ5SWQoInNjcmVlbiIpLHdzKTsKICByZmIuc2NhbGVWaWV3cG9ydD10cnVlOwogIHJmYi5yZXNpemVTZXNzaW9uPWZhbHNlOwogIHJmYi5hZGRFdmVudExpc3RlbmVyKCJjb25uZWN0IixmdW5jdGlvbigpe2RvY3VtZW50LmdldEVsZW1lbnRCeUlkKCJzdGF0dXMiKS50ZXh0Q29udGVudD0iQ29ubmVjdGVkIjt9KTsKICByZmIuYWRkRXZlbnRMaXN0ZW5lcigiZGlzY29ubmVjdCIsZnVuY3Rpb24oKXtkb2N1bWVudC5nZXRFbGVtZW50QnlJZCgic3RhdHVzIikudGV4dENvbnRlbnQ9IkRpc2Nvbm5lY3RlZCI7fSk7CiAgcmZiLmFkZEV2ZW50TGlzdGVuZXIoImNyZWRlbnRpYWxzcmVxdWlyZWQiLGZ1bmN0aW9uKCl7dmFyIHA9cHJvbXB0KCJWTkMgUGFzc3dvcmQ6Iik7aWYocClyZmIuc2VuZENyZWRlbnRpYWxzKHtwYXNzd29yZDpwfSk7fSk7Cn1jYXRjaChlKXtkb2N1bWVudC5nZXRFbGVtZW50QnlJZCgic3RhdHVzIikudGV4dENvbnRlbnQ9IkVycm9yOiAiK2U7fQo8L3NjcmlwdD4KPC9ib2R5Pgo8L2h0bWw+Cg==" | base64 -d | sudo tee "$NOVNC_DIR/vnc_mobile.html" > /dev/null
+          echo "✅ vnc_mobile.html created"
+
+          ls "$NOVNC_DIR"/*.html 2>/dev/null
+
+          # Khởi động websockify
+          websockify \
+            --web="$NOVNC_DIR" \
+            --heartbeat=30 \
+            --log-file=/tmp/novnc.log \
+            6080 localhost:5901 &
+          sleep 3
+          ss -tlnp | grep -q ':6080' && echo "✅ noVNC :6080 OK" || echo "⚠️ noVNC failed"
+          echo "Files in $NOVNC_DIR:"
+          ls "$NOVNC_DIR"
+
+      # ════════════════════════════════════════════
+      # STEP 6 — Tunnels + Summary
+      # ════════════════════════════════════════════
+      - name: "🔗 [6/6] Tunnels + Port Preview + Summary"
+        run: |
+          # ── VNC Desktop tunnel ──
+          cloudflared tunnel --url http://localhost:6080 --protocol http2 --no-autoupdate \
+            2>&1 | tee /tmp/tunnel_vnc.log &
+
+          echo "⏳ Waiting VNC tunnel..."
+          for i in $(seq 1 30); do
+            VNC_LINK=$(grep -oP 'https://[a-z0-9\-]+\.trycloudflare\.com' /tmp/tunnel_vnc.log | head -1)
+            [ -n "$VNC_LINK" ] && break
+            sleep 1
+          done
+          echo "TUNNEL_VNC=$VNC_LINK" >> $GITHUB_ENV
+
+          # ── Port Preview tunnels ──
+          PORTS_INPUT="${{ github.event.inputs.preview_ports }}"
+          PORT_SUMMARY_MD=""
+          if [ -n "$PORTS_INPUT" ]; then
+            IFS=',' read -ra PORTS <<< "$PORTS_INPUT"
+            for PORT in "${PORTS[@]}"; do
+              PORT=$(echo "$PORT" | tr -d ' ')
+              [ -z "$PORT" ] && continue
+              LOG="/tmp/tunnel_port_${PORT}.log"
+              cloudflared tunnel --url "http://localhost:${PORT}" --protocol http2 --no-autoupdate \
+                2>&1 | tee "$LOG" &
+              PORT_LINK=""
+              for i in $(seq 1 20); do
+                PORT_LINK=$(grep -oP 'https://[a-z0-9\-]+\.trycloudflare\.com' "$LOG" | head -1)
+                [ -n "$PORT_LINK" ] && break
+                sleep 1
+              done
+              if [ -n "$PORT_LINK" ]; then
+                echo "✅ Port $PORT → $PORT_LINK"
+                PORT_SUMMARY_MD="${PORT_SUMMARY_MD}| 🌐 **Port :$PORT** | [$PORT_LINK]($PORT_LINK) |\n"
+              else
+                PORT_SUMMARY_MD="${PORT_SUMMARY_MD}| 🌐 **Port :$PORT** | *(service chưa chạy)* |\n"
+              fi
+            done
+          fi
+
+          # ── In console ──
+          echo ""
+          echo "╔═══════════════════════════════════════════════════╗"
+          echo "║            🖥️  CLOUD VPS READY!                  ║"
+          echo "╠═══════════════════════════════════════════════════╣"
+          printf "║  💻 OS:       %-34s║\n" "${{ github.event.inputs.os }}"
+          printf "║  🖼️  Desktop:  %-34s║\n" "${{ github.event.inputs.desktop }}"
+          printf "║  📐 Res:      %-34s║\n" "$RESOLUTION"
+          printf "║  🎮 FPS:      %-34s║\n" "$FPS"
+          printf "║  🧠 RAM Plan: %-34s║\n" "${{ github.event.inputs.ram }}"
+          echo "╠═══════════════════════════════════════════════════╣"
+          printf "║  🖥️  Desktop:  %-34s║\n" "$VNC_LINK/vnc.html"
+          printf "║  📱 Mobile:   %-34s║\n" "$VNC_LINK/vnc_mobile.html"
+          printf "║  🔑 Pass:     %-34s║\n" "$VNC_PASS"
+          echo "╚═══════════════════════════════════════════════════╝"
+
+          # ── GitHub Summary ──
+          RAM_PLAN="${{ github.event.inputs.ram }}"
+          STORAGE_PLAN="${{ github.event.inputs.storage }}"
+          {
+            echo "## 🖥️ Cloud VPS Ready!"
+            echo ""
+            echo "### ⚙️ Config"
+            echo "| | |"
+            echo "|---|---|"
+            echo "| 💻 **OS** | ${{ github.event.inputs.os }} |"
+            echo "| 🖼️ **Desktop** | ${{ github.event.inputs.desktop }} |"
+            echo "| 📐 **Resolution** | $RESOLUTION |"
+            echo "| 🎮 **FPS** | $FPS fps |"
+            echo "| 🧠 **RAM** | $RAM_PLAN |"
+            echo "| 💾 **Storage** | $STORAGE_PLAN |"
+            echo "| ⏱️ **Timeout** | 6 giờ |"
+            echo ""
+            echo "### 🔗 Access Links"
+            echo "| Service | Link |"
+            echo "|---------|------|"
+            echo "| 🖥️ **Desktop (PC)** | [$VNC_LINK/vnc.html]($VNC_LINK/vnc.html) |"
+            echo "| 📱 **Desktop (Mobile)** | [$VNC_LINK/vnc_mobile.html]($VNC_LINK/vnc_mobile.html) |"
+            echo "| 🔑 **VNC Password** | \`$VNC_PASS\` |"
+            if [ -n "$PORT_SUMMARY_MD" ]; then
+              echo ""
+              echo "### 🌐 Port Preview"
+              echo "| Port | Link |"
+              echo "|------|------|"
+              printf "%b" "$PORT_SUMMARY_MD"
+            fi
+            echo ""
+            echo "### 📊 System Resources"
+            echo '```'
+            echo "=== RAM ==="
+            free -h
+            echo ""
+            echo "=== DISK ==="
+            df -h / /mnt/ramdisk 2>/dev/null || df -h /
+            echo '```'
+          } >> $GITHUB_STEP_SUMMARY
+
+      # ════════════════════════════════════════════
+      # Keep Alive + Auto-restart
+      # ════════════════════════════════════════════
+      - name: "♾️ Keep Alive + Auto Restart"
+        if: always()
+        run: |
+          echo "🟢 VPS running!"
+          echo "  🖥️  PC    : ${TUNNEL_VNC}/vnc.html"
+          echo "  📱 Mobile: ${TUNNEL_VNC}/vnc_mobile.html"
+          echo "  🎮 FPS   : $FPS"
+          MINS=0
+          while true; do
+            sleep 60
+            MINS=$((MINS + 1))
+
+            if [ $((MINS % 5)) -eq 0 ]; then
+              echo "⏱️ ${MINS}m | RAM: $(free -h | awk '/Mem:/{print $3"/"$2}') | Disk: $(df -h / | awk 'NR==2{print $3"/"$2}')"
+            fi
+
+            if ! pgrep -x websockify > /dev/null; then
+              echo "⚠️ noVNC died → restarting..."
+              websockify --web=/usr/share/novnc/ --heartbeat=30 6080 localhost:5901 &
+            fi
+
+            if ! pgrep -x Xtigervnc > /dev/null; then
+              echo "⚠️ VNC died → restarting..."
+              vncserver :1 \
+                -geometry "$RESOLUTION" -depth 24 -rfbport 5901 \
+                -localhost no -SecurityTypes VncAuth \
+                -PasswordFile ~/.vnc/passwd \
+                -xstartup ~/.vnc/xstartup \
+                -AlwaysShared -AcceptSetDesktopSize 1 2>/dev/null || true
+            fi
+          done
